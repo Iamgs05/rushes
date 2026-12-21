@@ -224,11 +224,19 @@ def _fake_ort(monkeypatch, available: list[str], active: list[str] | None, raise
 
 def test_ort_session_silent_cpu_fallback_is_unavailable(monkeypatch, tmp_path):
     # CUDA is listed but its libraries are missing: onnxruntime quietly builds a CPU session
-    _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], ["CPUExecutionProvider"])
+    _fake_ort(
+        monkeypatch,
+        ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        ["CPUExecutionProvider"],
+        raises=r"failed to load C:\Us" r"ers\Alice\onnxruntime\cudnn64_9.dll",
+    )
     with pytest.raises(EngineError) as e:
         hardware.ort_session(tmp_path / "m.onnx", ["cuda"])
     assert e.value.kind == "unavailable"
     assert "CUDAExecutionProvider" in str(e.value)
+    assert e.value.provider_creation_failed is True
+    assert "provider error: failed to load" in str(e.value)
+    assert "Alice" not in str(e.value)
 
 
 def test_ort_session_disables_max_cudnn_workspace_by_default(monkeypatch, tmp_path):
@@ -260,7 +268,9 @@ def test_ort_session_accepts_requested_provider_and_cpu(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(importlib.util.find_spec("onnxruntime") is None, reason="needs the matte extra (onnxruntime)")
 def test_doctor_json_carries_stage_plan(capsys, monkeypatch):
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
+    monkeypatch.setattr(
+        hardware, "detect", lambda probe_encoders=True, **_: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={})
+    )
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert env["data"]["stage_plan"]["matte"]["backend"] == "cpu"
@@ -269,7 +279,9 @@ def test_doctor_json_carries_stage_plan(capsys, monkeypatch):
 
 
 def test_doctor_bad_profile_is_a_warning_not_a_crash(capsys, monkeypatch):
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
+    monkeypatch.setattr(
+        hardware, "detect", lambda probe_encoders=True, **_: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={})
+    )
     main(["doctor", "--json", "--profile", "no-such-profile"])
     env = json.loads(capsys.readouterr().out)
     assert env["ok"] is True and env["data"]["caps"]["cpu_count"] == 8
@@ -345,15 +357,53 @@ def test_budget_inside_a_cgroup_is_sixty_percent_of_the_cgroup_limit(tmp_path, m
     assert hardware.memory_source()[1] == "host RAM"
 
 
+def test_a_wedged_vulkan_driver_never_blocks_detection_and_cpu_never_asks_it(monkeypatch):
+    """#478: `vulkaninfo` on a wedged driver cannot even be killed, so the wait for it is bounded from outside."""
+    import threading
+    import time
+
+    asked, release = [], threading.Event()
+
+    def cmd(args, timeout=10):
+        asked.append(args[0])
+        if args[0] == "vulkaninfo":
+            release.wait(30)  # `subprocess.run` after its kill: waits for a process in state D
+        return ""
+
+    bounded = hardware._cmd_bounded
+    monkeypatch.setattr(hardware, "_cmd", cmd)
+    monkeypatch.setattr(hardware, "_cmd_bounded", lambda args, timeout=10: bounded(args, 0))
+    monkeypatch.setattr(hardware, "which", lambda name: "/x/vulkaninfo" if name == "vulkaninfo" else None)
+    try:
+        t0 = time.monotonic()
+        assert hardware.detect(probe_encoders=False)["vulkan"] is False
+        assert "vulkaninfo" in asked and time.monotonic() - t0 < 15
+        asked.clear()
+        assert hardware.detect(probe_encoders=False, accel="cpu")["vulkan"] is False and "vulkaninfo" not in asked
+    finally:
+        release.set()
+
+
+def test_a_run_tells_detection_its_accel(ctx_factory, monkeypatch):
+    seen = []
+    monkeypatch.setattr(hardware, "detect", lambda **k: seen.append(k) or {})
+    assert ctx_factory(**{"hardware.accel": "cpu", "hardware.encode": "cpu"}).caps == {}
+    assert seen == [{"probe_encoders": False, "accel": "cpu"}]
+
+
 def test_doctor_names_the_cgroup_behind_the_budget(capsys, monkeypatch):
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
+    monkeypatch.setattr(
+        hardware, "detect", lambda probe_encoders=True, **_: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={})
+    )
     monkeypatch.setattr(hardware, "memory_source", lambda *a: (10.0, "cgroup /sys/fs/cgroup/a/memory.high"))
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert env["data"]["max_memory_gb"] == pytest.approx(6.0)
     assert env["data"]["memory_limit"] == {"gb": 10.0, "source": "cgroup /sys/fs/cgroup/a/memory.high"}
     monkeypatch.setattr(
-        hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, ffmpeg={"present": False}, tools={}, python={}, node="")
+        hardware,
+        "detect",
+        lambda probe_encoders=True, **_: dict(CPU_ONLY, ffmpeg={"present": False}, tools={}, python={}, node=""),
     )
     main(["doctor"])
     out = capsys.readouterr().out
@@ -478,11 +528,13 @@ def test_nvidia_hint_and_a_group_member_without_access(probe_env, monkeypatch):
 def test_doctor_prints_the_device_hint(capsys, monkeypatch):
     hint = "VAAPI unavailable: /dev/dri/renderD128 is not accessible (not in group render): sudo usermod -aG render $USER"
     caps = dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}, gpu_devices=[], device_hints=[hint])
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True, **_: caps)
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert hint in env["warnings"]
-    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}, tools={}, node=""))
+    monkeypatch.setattr(
+        hardware, "detect", lambda probe_encoders=True, **_: dict(caps, ffmpeg={"present": False}, tools={}, node="")
+    )
     main(["doctor"])
     assert hint in capsys.readouterr().out
 
@@ -599,3 +651,50 @@ def test_ort_cpu_session_is_not_profiled(monkeypatch, tmp_path):
     sess = hardware.ort_session(tmp_path / "m.onnx", ["cpu"])
     assert not getattr(last["opts"], "enable_profiling", False)
     assert sess is last["sess"]
+
+
+def _caps(*working: str) -> dict:
+    return {"ffmpeg": {"working_encoders": {name: True for name in working}}}
+
+
+def test_pick_encoder_auto_prefers_working_gpu_encoder():
+    enc = hardware.ENCODERS["cuda"]["h264"]
+    assert hardware.pick_encoder("auto", "h264", _caps(enc)) == ("cuda", enc)
+
+
+def test_pick_encoder_auto_without_working_gpu_falls_back_to_cpu():
+    assert hardware.pick_encoder("auto", "h264", _caps()) == ("cpu", hardware.ENCODERS["cpu"]["h264"])
+    assert hardware.pick_encoder("auto", "h264", {}) == ("cpu", hardware.ENCODERS["cpu"]["h264"])
+
+
+def test_pick_encoder_explicit_pref_falls_back_when_encoder_not_working():
+    assert hardware.pick_encoder("cuda", "h264", _caps()) == ("cpu", hardware.ENCODERS["cpu"]["h264"])
+
+
+def test_pick_encoder_codec_missing_on_accel_falls_through_to_cpu():
+    # videotoolbox lists no av1 encoder, so even a working h264 one cannot serve av1.
+    assert "av1" not in hardware.ENCODERS["videotoolbox"]
+    working = hardware.ENCODERS["videotoolbox"]["h264"]
+    assert hardware.pick_encoder("videotoolbox", "av1", _caps(working)) == ("cpu", hardware.ENCODERS["cpu"]["av1"])
+
+
+def test_pick_encoder_unknown_codec_returns_cpu_h264():
+    assert hardware.pick_encoder("auto", "vp9", _caps()) == ("cpu", "libx264")
+    assert hardware.pick_encoder("cuda", "vp9", _caps(hardware.ENCODERS["cuda"]["h264"])) == ("cpu", "libx264")
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (None, "yuv420p"),
+        ("", "yuv420p"),
+        ("yuv420p", "yuv420p"),
+        ("yuv444p", "yuv420p"),
+        ("yuv420p10le", "yuv420p10le"),
+        ("yuv422p12be", "yuv422p12be"),
+        ("yuv420p9le", "yuv420p9le"),
+        ("gray16le", "gray16le"),
+    ],
+)
+def test_mezzanine_pix_fmt_keeps_only_more_than_8_bit_formats(source, expected):
+    assert hardware.mezzanine_pix_fmt(source) == expected
