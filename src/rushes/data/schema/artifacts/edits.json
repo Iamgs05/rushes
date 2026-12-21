@@ -85,6 +85,10 @@
             "type": "number",
             "minimum": 0,
             "maximum": 1
+          },
+          "patch": {
+            "type": "boolean",
+            "description": "paint the box from a clean frame of the same spot instead of blurring it; refused (and blurred) when the area around it moves"
           }
         },
         "required": [
@@ -192,8 +196,12 @@
           "kind": {
             "enum": [
               "push-in",
+              "pull-out",
+              "drift",
               "punch-in",
               "ken-burns",
+              "screen-reframe",
+              "region-punch-in",
               "cut-cover",
               "dissolve"
             ],
@@ -350,16 +358,42 @@
           "hide": {
             "const": true,
             "description": "veto the span: the broll stage leaves it out"
+          },
+          "hold": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "the span's length in seconds, set in review (rushes feedback change on a broll: id)"
+          },
+          "time": {
+            "type": "number",
+            "minimum": 0,
+            "description": "the span's start in take seconds, set in review (feedback gives it in output seconds; apply converts it, so it stays on its words through a later recut)"
           }
         },
         "required": [
           "insert",
-          "t",
-          "hide"
+          "t"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "hide"
+            ]
+          },
+          {
+            "required": [
+              "hold"
+            ]
+          },
+          {
+            "required": [
+              "time"
+            ]
+          }
+        ]
       },
-      "description": "B-roll vetoes (rushes feedback reject of a broll: id): the broll stage leaves out the span of that insert anchored at take time t"
+      "description": "B-roll review entries (rushes feedback on a broll: id): hide leaves out the span of that insert anchored at take time t (a reject); hold and time set its length and start (a change)"
     },
     "cards": {
       "type": "array",
@@ -464,6 +498,40 @@
         ]
       },
       "description": "Presenter appearance vetoes and pins (rushes feedback on a layout: id): a veto leaves that beat on the screen, a pin puts the sentences starting in [t0, t1) on the face or keeps them on the screen"
+    },
+    "cold_open": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "const": "off"
+        }
+      ],
+      "description": "the sentence (id) copied to the head of the edit, whatever cut.cold_open says; off: none"
+    },
+    "takes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "line",
+          "t"
+        ],
+        "properties": {
+          "line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "t": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "description": "retakes.script: the take of a script line to keep, by a moment inside it (recording s)"
     }
   },
   "additionalProperties": false
