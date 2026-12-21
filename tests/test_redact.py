@@ -484,3 +484,27 @@ def test_shorts_are_blurred_too(sample_run):
     ]
     assert main([*args, "--out", str(out), "--json"]) == 0
     assert before >= 20 and top(short) <= 0.3 * before  # a sharp edge before; after, only the blur's soft blob
+
+
+@pytest.mark.parametrize(
+    ("box", "pad", "expected"),
+    [
+        ({"x": 0.4, "y": 0.4, "w": 0.2, "h": 0.1}, 0.05, {"x": 0.35, "y": 0.35, "w": 0.3, "h": 0.2}),
+        ({"x": 0.02, "y": 0.0, "w": 0.2, "h": 0.1}, 0.05, {"x": 0.0, "y": 0.0, "w": 0.27, "h": 0.15}),
+        ({"x": 0.8, "y": 0.85, "w": 0.2, "h": 0.12}, 0.05, {"x": 0.75, "y": 0.8, "w": 0.25, "h": 0.2}),
+        ({"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}, 0.1, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}),
+        ({"x": 0.3, "y": 0.2, "w": 0.1, "h": 0.4}, 0.0, {"x": 0.3, "y": 0.2, "w": 0.1, "h": 0.4}),
+    ],
+    ids=["middle", "left-top-edge", "right-bottom-edge", "whole-frame", "no-pad"],
+)
+def test_pad_box_grows_each_side_and_stays_in_frame(box, pad, expected):
+    out = R.pad_box(box, pad)
+    assert out == pytest.approx(expected)
+    assert 0.0 <= out["x"] and 0.0 <= out["y"]
+    assert out["x"] + out["w"] <= 1.0 + 1e-9 and out["y"] + out["h"] <= 1.0 + 1e-9
+
+
+def test_pad_box_leaves_the_input_box_alone():
+    box = {"x": 0.4, "y": 0.4, "w": 0.2, "h": 0.1}
+    R.pad_box(box, 0.05)
+    assert box == {"x": 0.4, "y": 0.4, "w": 0.2, "h": 0.1}
